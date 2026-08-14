@@ -3,14 +3,66 @@ using System.Diagnostics;
 namespace WasapiRecorder;
 
 /// <summary>
-/// Post-record only. Never called while the capture thread is running --
-/// libmp3lame's encode cost is unpredictable enough (occasional multi-ms to
-/// multi-tens-of-ms spikes under load) that doing it live risks stealing
-/// CPU from the WASAPI callback and dropping frames. By the time this runs,
-/// the WAV is a finished, static file on disk.
+/// Encodes only finalized, static WAV segments. Track-end encoding can run
+/// while the next track is being captured, but Recorder feeds this through
+/// one bounded sequential worker and this process is lowered to below-normal
+/// priority so it cannot create concurrent encoder contention.
 /// </summary>
 public static class Mp3Encoder
 {
+    internal static ProcessPriorityClass EncoderProcessPriority => ProcessPriorityClass.BelowNormal;
+
+    public static async Task<string> VerifyAvailableAsync(string ffmpegPath = "ffmpeg")
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = ffmpegPath,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        psi.ArgumentList.Add("-version");
+
+        using var process = new Process { StartInfo = psi };
+        try
+        {
+            process.Start();
+            try
+            {
+                process.PriorityClass = EncoderProcessPriority;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // The process can exit before priority is applied. Encoding
+                // correctness does not depend on this best-effort safeguard.
+            }
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            throw new InvalidOperationException(
+                $"Could not start ffmpeg ('{ffmpegPath}'). Install a working FFmpeg build and ensure it is on PATH.",
+                ex);
+        }
+
+        Task<string> stdOutTask = process.StandardOutput.ReadToEndAsync();
+        Task<string> stdErrTask = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync().ConfigureAwait(false);
+        string standardOutput = await stdOutTask.ConfigureAwait(false);
+        string standardError = await stdErrTask.ConfigureAwait(false);
+        if (process.ExitCode != 0)
+        {
+            throw new InvalidOperationException(
+                $"ffmpeg availability check exited with code {process.ExitCode}. {SummarizeError(standardError)}");
+        }
+
+        string? version = standardOutput.Split(
+                new[] { '\r', '\n' },
+                StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .FirstOrDefault();
+        return version ?? "ffmpeg (version not reported)";
+    }
+
     public static async Task<bool> EncodeAsync(string wavPath, string mp3Path, MetadataSnapshot meta, int bitrateKbps, string ffmpegPath = "ffmpeg")
     {
         var psi = new ProcessStartInfo
@@ -25,6 +77,8 @@ public static class Mp3Encoder
         bool hasCover = !string.IsNullOrEmpty(meta.ThumbnailPath) && File.Exists(meta.ThumbnailPath);
 
         psi.ArgumentList.Add("-y");
+        psi.ArgumentList.Add("-hide_banner");
+        psi.ArgumentList.Add("-nostdin");
         psi.ArgumentList.Add("-i");
         psi.ArgumentList.Add(wavPath);
 
@@ -66,20 +120,78 @@ public static class Mp3Encoder
         psi.ArgumentList.Add(mp3Path);
 
         using var process = new Process { StartInfo = psi };
-        process.Start();
+        try
+        {
+            process.Start();
+            try
+            {
+                process.PriorityClass = EncoderProcessPriority;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // Best effort only. A very short encode can exit before its
+                // priority is changed; output validation still applies.
+            }
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            throw new InvalidOperationException(
+                $"Could not start ffmpeg ('{ffmpegPath}'). Install a working FFmpeg build and ensure it is on PATH.",
+                ex);
+        }
 
         // Standard output/error must be drained concurrently, not after
         // WaitForExit -- ffmpeg writes progress to stderr and an unread
         // pipe buffer filling up will deadlock the child process. This is
-        // fine here because it's a background post-record task, not the
-        // live capture path.
+        // fine here because it runs on the bounded background encoder worker,
+        // never the live capture path.
         var stdErrTask = process.StandardError.ReadToEndAsync();
         var stdOutTask = process.StandardOutput.ReadToEndAsync();
 
-        await process.WaitForExitAsync();
+        await process.WaitForExitAsync().ConfigureAwait(false);
         await Task.WhenAll(stdErrTask, stdOutTask);
 
-        return process.ExitCode == 0;
+        string standardError = await stdErrTask.ConfigureAwait(false);
+        if (process.ExitCode != 0)
+        {
+            TryDeletePartialOutput(mp3Path);
+            throw new InvalidOperationException(
+                $"ffmpeg exited with code {process.ExitCode} while encoding '{Path.GetFileName(wavPath)}'. " +
+                SummarizeError(standardError));
+        }
+
+        var output = new FileInfo(mp3Path);
+        if (!output.Exists || output.Length == 0)
+        {
+            TryDeletePartialOutput(mp3Path);
+            throw new InvalidOperationException(
+                $"ffmpeg reported success but did not create a non-empty MP3 for '{Path.GetFileName(wavPath)}'.");
+        }
+
+        return true;
+    }
+
+    private static string SummarizeError(string standardError)
+    {
+        string[] lines = standardError.Split(
+            new[] { '\r', '\n' },
+            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (lines.Length == 0) return "ffmpeg produced no error details.";
+        return string.Join(" | ", lines.TakeLast(8));
+    }
+
+    private static void TryDeletePartialOutput(string path)
+    {
+        try
+        {
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
 
     private static void AddMetadata(ProcessStartInfo psi, string key, string? value)

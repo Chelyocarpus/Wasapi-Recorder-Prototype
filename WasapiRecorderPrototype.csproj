@@ -9,9 +9,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>
-    <!-- 10.0.19041.0 (Windows 10 2004) is required for process-specific loopback
-         capture (ActivateAudioInterfaceAsync + PROCESS_LOOPBACK), which is what
-         makes the Source picker actually isolate audio per-app. -->
+    <!-- The app can run its system-loopback path on 19041. Explicit process
+         loopback is guarded at runtime because Microsoft documents its
+         AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS contract as build 20348+. -->
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <UseWindowsForms>true</UseWindowsForms>
@@ -21,6 +21,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="wasabi.ico" />
+    <Compile Remove="tests\**\*.cs" />
   </ItemGroup>
 
 </Project>

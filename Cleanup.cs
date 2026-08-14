@@ -1,79 +1,255 @@
+using System.Buffers.Binary;
+using System.Text;
+
 namespace WasapiRecorder;
 
 /// <summary>
-/// Repairs WAV files left behind by an unclean shutdown (process killed,
-/// crash, power loss) between the placeholder header being written and the
-/// real header being patched in. Such a file plays as "0 seconds" in most
-/// software even though the PCM data is intact on disk, because the header
-/// still declares a zero data size.
-///
-/// This is intentionally repair-only, never delete-only: recorded audio is
-/// exactly the thing this whole app exists to not lose, so an automated
-/// pass never removes a file with real content in it. The only files this
-/// app ever deletes automatically are ones it creates and discards within
-/// the same run, before the user could have listened to them --
-/// see <see cref="Recorder.QueueOrDiscardSegment"/> (degenerate/near-empty
-/// segments) and the "delete WAV after successful MP3 encode" option
-/// (deletes only after ffmpeg has already produced a good replacement).
+/// Repairs WAV files left behind by an unclean shutdown. Repair is deliberately
+/// limited to session directories marked by this application, and every target
+/// is parsed as RIFF/WAVE before any bytes are changed.
 /// </summary>
 public static class Cleanup
 {
-    private const int HeaderSize = 44;
+    internal const string SessionMarkerFileName = ".wasapi-recorder-session";
+    private const string SessionMarkerContents = "WasapiRecorderSession/1\n";
+    private const int RiffHeaderSize = 12;
+    private const int ChunkHeaderSize = 8;
+    private const int MinimumWaveFormatSize = 16;
+    private const int ExtensibleWaveFormatSize = 40;
 
     /// <summary>
-    /// Scans rootDirectory recursively for .wav files whose RIFF header
-    /// doesn't match their actual size and rewrites the header in place.
-    /// Files currently open by an active recorder are skipped automatically
-    /// (the exclusive-access probe below fails harmlessly and moves on).
+    /// Marks a newly-created working directory as owned by this recorder.
+    /// Cleanup will never modify WAV files outside a directory containing this
+    /// exact marker and version.
+    /// </summary>
+    internal static void CreateSessionMarker(string sessionDirectory)
+    {
+        Directory.CreateDirectory(sessionDirectory);
+        File.WriteAllText(
+            Path.Combine(sessionDirectory, SessionMarkerFileName),
+            SessionMarkerContents,
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+    }
+
+    /// <summary>
+    /// Scans only immediate, app-marked session directories under
+    /// <paramref name="rootDirectory"/>. Files currently open by an active
+    /// recorder and malformed or unsupported WAV layouts are left untouched.
     /// </summary>
     public static (int repaired, int scanned) RepairOrphanedWavHeaders(string rootDirectory)
     {
         if (!Directory.Exists(rootDirectory)) return (0, 0);
 
         int scanned = 0, repaired = 0;
-        foreach (string wavPath in Directory.EnumerateFiles(rootDirectory, "*.wav", SearchOption.AllDirectories))
+        foreach (string sessionDirectory in Directory.EnumerateDirectories(rootDirectory, "*", SearchOption.TopDirectoryOnly))
         {
-            scanned++;
+            if (!HasValidSessionMarker(sessionDirectory)) continue;
+
+            string[] wavPaths;
             try
             {
-                if (TryRepairHeader(wavPath)) repaired++;
+                wavPaths = Directory.GetFiles(sessionDirectory, "*.wav", SearchOption.TopDirectoryOnly);
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                // In use (e.g. an active recording) or otherwise locked -- skip.
+                continue;
             }
-            catch (UnauthorizedAccessException)
+
+            foreach (string wavPath in wavPaths)
             {
+                try
+                {
+                    if (IsReparsePoint(wavPath)) continue;
+                    scanned++;
+                    if (TryRepairHeader(wavPath)) repaired++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // In use (for example, an active recording), inaccessible,
+                    // or concurrently removed: leave it untouched.
+                }
             }
         }
         return (repaired, scanned);
     }
 
+    private static bool HasValidSessionMarker(string sessionDirectory)
+    {
+        try
+        {
+            if (IsReparsePoint(sessionDirectory)) return false;
+            string markerPath = Path.Combine(sessionDirectory, SessionMarkerFileName);
+            return File.Exists(markerPath)
+                   && !IsReparsePoint(markerPath)
+                   && File.ReadAllText(markerPath) == SessionMarkerContents;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     private static bool TryRepairHeader(string wavPath)
     {
         using var fs = new FileStream(wavPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-        if (fs.Length < HeaderSize) return false; // not even a full header; leave it alone
+        if (fs.Length < RiffHeaderSize || fs.Length - 8 > uint.MaxValue) return false;
 
-        Span<byte> header = stackalloc byte[HeaderSize];
-        if (fs.Read(header) != HeaderSize) return false;
+        Span<byte> riffHeader = stackalloc byte[RiffHeaderSize];
+        if (!ReadExactly(fs, riffHeader)) return false;
+        if (!HasFourCc(riffHeader, 0, "RIFF") || !HasFourCc(riffHeader, 8, "WAVE")) return false;
 
-        bool looksLikeWav =
-            header[0] == (byte)'R' && header[1] == (byte)'I' && header[2] == (byte)'F' && header[3] == (byte)'F' &&
-            header[8] == (byte)'W' && header[9] == (byte)'A' && header[10] == (byte)'V' && header[11] == (byte)'E';
-        if (!looksLikeWav) return false;
+        long cursor = RiffHeaderSize;
+        ushort blockAlign = 0;
+        long dataSizeOffset = -1;
+        long dataStart = -1;
 
-        long actualDataBytes = fs.Length - HeaderSize;
-        if (actualDataBytes <= 0) return false;
+        Span<byte> chunkHeader = stackalloc byte[ChunkHeaderSize];
+        Span<byte> waveFormat = stackalloc byte[ExtensibleWaveFormatSize];
+        while (cursor <= fs.Length - ChunkHeaderSize)
+        {
+            fs.Position = cursor;
+            if (!ReadExactly(fs, chunkHeader)) return false;
 
-        uint declaredDataBytes = BitConverter.ToUInt32(header[40..44]);
-        if (declaredDataBytes == (uint)actualDataBytes) return false; // header already correct
+            uint declaredChunkBytes = BinaryPrimitives.ReadUInt32LittleEndian(chunkHeader[4..8]);
+            long chunkDataStart = cursor + ChunkHeaderSize;
 
-        uint riffSize = (uint)(36 + actualDataBytes);
-        BitConverter.TryWriteBytes(header[4..8], riffSize);
-        BitConverter.TryWriteBytes(header[40..44], (uint)actualDataBytes);
+            if (HasFourCc(chunkHeader, 0, "fmt "))
+            {
+                if (declaredChunkBytes < MinimumWaveFormatSize ||
+                    chunkDataStart + MinimumWaveFormatSize > fs.Length)
+                {
+                    return false;
+                }
 
-        fs.Seek(0, SeekOrigin.Begin);
-        fs.Write(header);
+                fs.Position = chunkDataStart;
+                if (!ReadExactly(fs, waveFormat[..MinimumWaveFormatSize]))
+                {
+                    return false;
+                }
+                ushort formatTag = BinaryPrimitives.ReadUInt16LittleEndian(waveFormat[0..2]);
+                int inspectedBytes = MinimumWaveFormatSize;
+                if (formatTag == WAVEFORMATEX.WAVE_FORMAT_EXTENSIBLE)
+                {
+                    if (declaredChunkBytes < ExtensibleWaveFormatSize ||
+                        chunkDataStart + ExtensibleWaveFormatSize > fs.Length ||
+                        !ReadExactly(fs, waveFormat[MinimumWaveFormatSize..ExtensibleWaveFormatSize]))
+                    {
+                        return false;
+                    }
+                    inspectedBytes = ExtensibleWaveFormatSize;
+                }
+                if (!TryValidateWaveFormat(waveFormat[..inspectedBytes], out blockAlign)) return false;
+            }
+            else if (HasFourCc(chunkHeader, 0, "data"))
+            {
+                if (blockAlign == 0) return false; // app-owned WAVs always place fmt before data
+                dataSizeOffset = cursor + 4;
+                dataStart = chunkDataStart;
+                break;
+            }
+
+            long paddedChunkBytes = (long)declaredChunkBytes + (declaredChunkBytes & 1u);
+            if (paddedChunkBytes > fs.Length - chunkDataStart) return false;
+            cursor = chunkDataStart + paddedChunkBytes;
+        }
+
+        if (dataSizeOffset < 0 || dataStart < 0) return false;
+
+        // Version 1 recorder sessions always write data as the final chunk.
+        // The marker establishes that ownership/format contract; the RIFF walk
+        // above establishes the actual location instead of assuming byte 40.
+        long actualDataBytes = fs.Length - dataStart;
+        if (actualDataBytes <= 0 || actualDataBytes > uint.MaxValue || actualDataBytes % blockAlign != 0)
+        {
+            return false;
+        }
+
+        uint actualRiffSize = checked((uint)(fs.Length - 8));
+        uint actualDataSize = checked((uint)actualDataBytes);
+        uint declaredRiffSize = BinaryPrimitives.ReadUInt32LittleEndian(riffHeader[4..8]);
+
+        fs.Position = dataSizeOffset;
+        Span<byte> sizeBytes = stackalloc byte[4];
+        if (!ReadExactly(fs, sizeBytes)) return false;
+        uint declaredDataSize = BinaryPrimitives.ReadUInt32LittleEndian(sizeBytes);
+
+        if (declaredRiffSize == actualRiffSize && declaredDataSize == actualDataSize) return false;
+
+        BinaryPrimitives.WriteUInt32LittleEndian(sizeBytes, actualRiffSize);
+        fs.Position = 4;
+        fs.Write(sizeBytes);
+
+        BinaryPrimitives.WriteUInt32LittleEndian(sizeBytes, actualDataSize);
+        fs.Position = dataSizeOffset;
+        fs.Write(sizeBytes);
+        fs.Flush(flushToDisk: true);
         return true;
     }
+
+    private static bool TryValidateWaveFormat(ReadOnlySpan<byte> format, out ushort blockAlign)
+    {
+        ushort formatTag = BinaryPrimitives.ReadUInt16LittleEndian(format[0..2]);
+        ushort channels = BinaryPrimitives.ReadUInt16LittleEndian(format[2..4]);
+        uint sampleRate = BinaryPrimitives.ReadUInt32LittleEndian(format[4..8]);
+        uint averageBytesPerSecond = BinaryPrimitives.ReadUInt32LittleEndian(format[8..12]);
+        blockAlign = BinaryPrimitives.ReadUInt16LittleEndian(format[12..14]);
+        ushort bitsPerSample = BinaryPrimitives.ReadUInt16LittleEndian(format[14..16]);
+
+        bool supportedTag = formatTag is WAVEFORMATEX.WAVE_FORMAT_PCM or WAVEFORMATEX.WAVE_FORMAT_IEEE_FLOAT;
+        if (formatTag == WAVEFORMATEX.WAVE_FORMAT_EXTENSIBLE)
+        {
+            if (format.Length < ExtensibleWaveFormatSize ||
+                BinaryPrimitives.ReadUInt16LittleEndian(format[16..18]) < 22)
+            {
+                blockAlign = 0;
+                return false;
+            }
+            ushort validBits = BinaryPrimitives.ReadUInt16LittleEndian(format[18..20]);
+            Guid subtype = new(format[24..40]);
+            supportedTag = subtype == ComGuids.KSDATAFORMAT_SUBTYPE_PCM ||
+                subtype == ComGuids.KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+            if (validBits == 0 || validBits > bitsPerSample)
+            {
+                blockAlign = 0;
+                return false;
+            }
+        }
+        if (!supportedTag || channels == 0 || sampleRate == 0 || blockAlign == 0 ||
+            bitsPerSample == 0 || bitsPerSample % 8 != 0)
+        {
+            blockAlign = 0;
+            return false;
+        }
+
+        uint expectedBlockAlign = (uint)channels * (bitsPerSample / 8u);
+        if (blockAlign != expectedBlockAlign || (ulong)sampleRate * blockAlign != averageBytesPerSecond)
+        {
+            blockAlign = 0;
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool ReadExactly(Stream stream, Span<byte> destination)
+    {
+        int totalRead = 0;
+        while (totalRead < destination.Length)
+        {
+            int read = stream.Read(destination[totalRead..]);
+            if (read == 0) return false;
+            totalRead += read;
+        }
+        return true;
+    }
+
+    private static bool HasFourCc(ReadOnlySpan<byte> bytes, int offset, string value)
+        => bytes.Length >= offset + 4
+           && bytes[offset] == value[0]
+           && bytes[offset + 1] == value[1]
+           && bytes[offset + 2] == value[2]
+           && bytes[offset + 3] == value[3];
+
+    private static bool IsReparsePoint(string path)
+        => (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
 }

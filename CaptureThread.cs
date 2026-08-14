@@ -3,7 +3,18 @@ using System.Runtime.InteropServices;
 namespace WasapiRecorder;
 
 /// <summary>Immutable description of the PCM format the capture thread negotiated.</summary>
-public sealed record AudioFormat(int SampleRate, int Channels, int BitsPerSample, int BlockAlign, bool IsFloat);
+public sealed record AudioFormat(
+    int SampleRate,
+    int Channels,
+    int BitsPerSample,
+    int BlockAlign,
+    bool IsFloat,
+    int ValidBitsPerSample = 0,
+    uint ChannelMask = 0,
+    bool UseExtensibleWaveFormat = false)
+{
+    public int EffectiveValidBitsPerSample => ValidBitsPerSample == 0 ? BitsPerSample : ValidBitsPerSample;
+}
 
 /// <summary>
 /// Owns one dedicated, MMCSS-boosted OS thread that does WASAPI loopback
@@ -29,17 +40,41 @@ public sealed class CaptureThread : IDisposable
     private volatile bool _stopRequested;
     private Exception? _threadException;
 
+    internal const AUDCLNT_STREAMFLAGS ProcessLoopbackStreamFlags =
+        AUDCLNT_STREAMFLAGS.AUDCLNT_STREAMFLAGS_LOOPBACK |
+        AUDCLNT_STREAMFLAGS.AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+        AUDCLNT_STREAMFLAGS.AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+        AUDCLNT_STREAMFLAGS.AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
     private long _totalFramesCaptured;
     private long _silenceFramesInserted;
+    private long _gapFramesNotInserted;
+    private long _timestampGapCount;
     private long _discontinuityCount;
+    private long _firstDiscontinuityFrame = -1;
 
     public AudioFormat? Format { get; private set; }
     public long TotalFramesCaptured => Interlocked.Read(ref _totalFramesCaptured);
     public long SilenceFramesInserted => Interlocked.Read(ref _silenceFramesInserted);
+    public long GapFramesNotInserted => Interlocked.Read(ref _gapFramesNotInserted);
+    public long TimestampGapCount => Interlocked.Read(ref _timestampGapCount);
     public long DiscontinuityCount => Interlocked.Read(ref _discontinuityCount);
+    public long? FirstDiscontinuityFrame
+    {
+        get
+        {
+            long frame = Interlocked.Read(ref _firstDiscontinuityFrame);
+            return frame < 0 ? null : frame;
+        }
+    }
+    public Exception? Failure => Volatile.Read(ref _threadException);
+
+    /// <summary>Raised once when the capture worker terminates because of an unexpected failure.</summary>
+    public event Action<Exception>? Faulted;
 
     private readonly ManualResetEventSlim _formatReady = new(false);
     private readonly ManualResetEventSlim _beginCaptureSignal = new(false);
+    private readonly ManualResetEventSlim _captureStarted = new(false);
 
     /// <summary>
     /// targetProcessId null = default-device loopback (the whole system
@@ -76,23 +111,51 @@ public sealed class CaptureThread : IDisposable
         {
             throw new TimeoutException("WASAPI capture thread did not initialize in time.");
         }
-        if (_threadException != null)
+        if (Failure is Exception failure)
         {
-            throw new InvalidOperationException("WASAPI capture thread failed to start.", _threadException);
+            throw new InvalidOperationException("WASAPI capture thread failed to start.", failure);
         }
     }
 
-    /// <summary>Releases the capture thread to call IAudioClient::Start() and begin the hot loop.</summary>
-    public void BeginCapture() => _beginCaptureSignal.Set();
+    /// <summary>
+    /// Releases the capture thread to call IAudioClient::Start() and waits for
+    /// that call to succeed. The caller must not advertise an active recording
+    /// until this method returns.
+    /// </summary>
+    public void BeginCapture()
+    {
+        _beginCaptureSignal.Set();
+        if (!_captureStarted.Wait(TimeSpan.FromSeconds(5)))
+        {
+            throw new TimeoutException("WASAPI capture stream did not start in time.");
+        }
+        if (Failure is Exception failure)
+        {
+            throw new InvalidOperationException("WASAPI capture stream failed to start.", failure);
+        }
+        if (_stopRequested)
+        {
+            throw new InvalidOperationException("WASAPI capture stream stopped before it could start.");
+        }
+    }
 
-    public void Stop()
+    public void Stop() => StopCore(throwOnCaptureFailure: true);
+
+    internal void StopForFinalization() => StopCore(throwOnCaptureFailure: false);
+
+    private void StopCore(bool throwOnCaptureFailure)
     {
         _stopRequested = true;
         _beginCaptureSignal.Set(); // in case Stop() is called before BeginCapture()
-        _thread?.Join(TimeSpan.FromSeconds(5));
-        if (_threadException != null)
+        var thread = _thread;
+        if (thread != null && !ReferenceEquals(Thread.CurrentThread, thread) &&
+            !thread.Join(TimeSpan.FromSeconds(5)))
         {
-            throw new InvalidOperationException("WASAPI capture thread failed.", _threadException);
+            throw new TimeoutException("WASAPI capture thread did not stop in time.");
+        }
+        if (throwOnCaptureFailure && Failure is Exception failure)
+        {
+            throw new InvalidOperationException("WASAPI capture thread failed.", failure);
         }
     }
 
@@ -105,12 +168,10 @@ public sealed class CaptureThread : IDisposable
         IAudioClient? audioClient = null;
         object? captureClientObj = null;
         IAudioCaptureClient? captureClient = null;
-        object? clockObj = null;
-        IAudioClock? audioClock = null;
         IntPtr mixFormatPtr = IntPtr.Zero;    // freed via FreeCoTaskMem (COM-allocated by GetMixFormat)
         IntPtr customFormatPtr = IntPtr.Zero; // freed via FreeHGlobal (ours, process-loopback path only)
         bool mmcssEnabled = false;
-        ulong clockFreq = 0;
+        bool audioClientStarted = false;
 
         try
         {
@@ -120,8 +181,11 @@ public sealed class CaptureThread : IDisposable
                 // involved at all -- the virtual "VAD\Process_Loopback"
                 // device hands back an IAudioClient scoped to one process
                 // (+ children) directly. This mode doesn't support
-                // GetMixFormat, so the format is fixed here instead of
-                // negotiated.
+                // GetMixFormat. Request one explicit uncompressed output
+                // contract and ask the shared audio engine to channel-mix
+                // and resample into it, as Microsoft's ApplicationLoopback
+                // sample does. Without AUTOCONVERTPCM this fixed format can
+                // fail on, or be misinterpreted against, a different mix.
                 clientObj = ProcessLoopback.ActivateProcessLoopbackAudioClient(targetPid, _includeProcessTree);
                 audioClient = (IAudioClient)clientObj;
 
@@ -145,7 +209,7 @@ public sealed class CaptureThread : IDisposable
                 const long hnsBufferDuration = 200 * 10_000; // 200ms device buffer
                 audioClient.Initialize(
                     AUDCLNT_SHAREMODE.AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS.AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS.AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    ProcessLoopbackStreamFlags,
                     hnsBufferDuration,
                     0,
                     customFormatPtr,
@@ -155,7 +219,12 @@ public sealed class CaptureThread : IDisposable
             {
                 var enumeratorGuid = ComGuids.CLSID_MMDeviceEnumerator;
                 var enumeratorIid = ComGuids.IID_IMMDeviceEnumerator;
-                NativeMethods.CoCreateInstance(ref enumeratorGuid, IntPtr.Zero, NativeMethods.CLSCTX_ALL, ref enumeratorIid, out enumeratorObj);
+                Marshal.ThrowExceptionForHR(NativeMethods.CoCreateInstance(
+                    ref enumeratorGuid,
+                    IntPtr.Zero,
+                    NativeMethods.CLSCTX_ALL,
+                    ref enumeratorIid,
+                    out enumeratorObj));
                 var enumerator = (IMMDeviceEnumerator)enumeratorObj!;
 
                 // Loopback capture: we open the default RENDER endpoint (speakers)
@@ -167,16 +236,7 @@ public sealed class CaptureThread : IDisposable
                 audioClient = (IAudioClient)clientObj;
 
                 audioClient.GetMixFormat(out mixFormatPtr);
-                var wfx = Marshal.PtrToStructure<WAVEFORMATEX>(mixFormatPtr);
-                bool isFloat = wfx.wFormatTag == WAVEFORMATEX.WAVE_FORMAT_IEEE_FLOAT
-                    || (wfx.wFormatTag == WAVEFORMATEX.WAVE_FORMAT_EXTENSIBLE && wfx.wBitsPerSample == 32);
-
-                Format = new AudioFormat(
-                    SampleRate: (int)wfx.nSamplesPerSec,
-                    Channels: wfx.nChannels,
-                    BitsPerSample: wfx.wBitsPerSample,
-                    BlockAlign: wfx.nBlockAlign,
-                    IsFloat: isFloat);
+                Format = WaveFormatParser.Parse(mixFormatPtr);
 
                 const long hnsBufferDuration = 200 * 10_000; // 200ms device buffer
                 audioClient.Initialize(
@@ -196,28 +256,6 @@ public sealed class CaptureThread : IDisposable
             audioClient.GetService(ref captureClientIid, out captureClientObj);
             captureClient = (IAudioCaptureClient)captureClientObj;
 
-            // IAudioClock is used only to keep file duration honest via
-            // silence-padding (see the capture loop below); it's a "nice to
-            // have", not load-bearing, and process-loopback-activated
-            // clients are not guaranteed to support it -- degrade quietly
-            // to "no gap-filling" rather than fail the whole recording.
-            try
-            {
-                var clockIid = ComGuids.IID_IAudioClock;
-                audioClient.GetService(ref clockIid, out clockObj);
-                audioClock = (IAudioClock)clockObj;
-                audioClock.GetFrequency(out clockFreq);
-            }
-            catch (Exception ex) when (ex is COMException or InvalidCastException)
-            {
-                // Some activations (process-loopback in particular) don't
-                // support IAudioClock; GetService's failure can surface as
-                // either a COM HRESULT or a marshaling InvalidCastException
-                // depending on exactly how the interface query fails.
-                audioClock = null;
-                clockObj = null;
-            }
-
             mmcssEnabled = Mmcss.Enable();
 
             // Everything above this point is one-time setup; signal that the
@@ -232,8 +270,12 @@ public sealed class CaptureThread : IDisposable
             }
 
             audioClient.Start();
+            audioClientStarted = true;
+            _captureStarted.Set();
 
             int blockAlign = Format.BlockAlign;
+            int maxGapFillFrames = Math.Max(1, Format.SampleRate / 4); // bound recovery work to 250 ms
+            var positionTracker = new CapturePositionTracker();
 
             while (!_stopRequested)
             {
@@ -251,31 +293,45 @@ public sealed class CaptureThread : IDisposable
 
                     if (flags.HasFlag(AUDCLNT_BUFFERFLAGS.AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY))
                     {
+                        Interlocked.CompareExchange(
+                            ref _firstDiscontinuityFrame,
+                            Interlocked.Read(ref _totalFramesCaptured),
+                            -1);
                         Interlocked.Increment(ref _discontinuityCount);
                     }
 
-                    // Keep the file's wall-clock duration honest: compare frames
-                    // we've actually captured against what the device clock says
-                    // should have elapsed, and pad the gap with silence. Skipped
-                    // entirely if this activation didn't support IAudioClock.
-                    if (audioClock != null)
+                    bool timestampValid = !flags.HasFlag(AUDCLNT_BUFFERFLAGS.AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
+                    ulong missingFrames = positionTracker.ObservePacket(devicePosition, numFrames, timestampValid);
+                    if (missingFrames > 0)
                     {
-                        audioClock.GetPosition(out ulong clockPos, out _);
-                        long expectedFrames = (long)((double)clockPos / clockFreq * Format.SampleRate);
-                        long captured = Interlocked.Read(ref _totalFramesCaptured);
-                        if (expectedFrames > captured)
+                        Interlocked.Increment(ref _timestampGapCount);
+                        if (missingFrames <= (ulong)maxGapFillFrames)
                         {
-                            long gapFrames = expectedFrames - captured;
-                            WriteSilence(gapFrames, blockAlign);
-                            Interlocked.Add(ref _silenceFramesInserted, gapFrames);
-                            Interlocked.Add(ref _totalFramesCaptured, gapFrames);
+                            ulong silenceBytes = missingFrames * (ulong)blockAlign;
+                            if (silenceBytes <= int.MaxValue && _ringBuffer.TryWriteSilence((int)silenceBytes))
+                            {
+                                long insertedFrames = checked((long)missingFrames);
+                                Interlocked.Add(ref _silenceFramesInserted, insertedFrames);
+                                Interlocked.Add(ref _totalFramesCaptured, insertedFrames);
+                            }
+                            else
+                            {
+                                Interlocked.Add(ref _gapFramesNotInserted, checked((long)missingFrames));
+                            }
+                        }
+                        else
+                        {
+                            // A large jump is more likely a reset/invalid stream
+                            // transition than a useful gap to synthesize. Do not
+                            // let zero filling monopolize the real-time thread.
+                            Interlocked.Add(ref _gapFramesNotInserted, checked((long)Math.Min(missingFrames, (ulong)long.MaxValue)));
                         }
                     }
 
                     int byteCount = (int)numFrames * blockAlign;
                     if (flags.HasFlag(AUDCLNT_BUFFERFLAGS.AUDCLNT_BUFFERFLAGS_SILENT) || pData == IntPtr.Zero)
                     {
-                        WriteSilence(numFrames, blockAlign);
+                        _ringBuffer.TryWriteSilence(byteCount);
                     }
                     else
                     {
@@ -293,20 +349,33 @@ public sealed class CaptureThread : IDisposable
             }
 
             audioClient.Stop();
+            audioClientStarted = false;
         }
         catch (Exception ex)
         {
-            _threadException = ex;
-            _formatReady.Set();
+            ReportFailure(ex);
         }
         finally
         {
+            if (audioClientStarted && audioClient != null)
+            {
+                try
+                {
+                    audioClient.Stop();
+                }
+                catch (Exception ex)
+                {
+                    ReportFailure(ex);
+                }
+            }
+
+            _formatReady.Set();
+            _captureStarted.Set();
             if (mmcssEnabled) Mmcss.Revert();
             if (eventHandle != IntPtr.Zero) NativeMethods.CloseHandle(eventHandle);
             if (mixFormatPtr != IntPtr.Zero) Marshal.FreeCoTaskMem(mixFormatPtr);
             if (customFormatPtr != IntPtr.Zero) Marshal.FreeHGlobal(customFormatPtr);
 
-            ReleaseCom(clockObj);
             ReleaseCom(captureClientObj);
             ReleaseCom(clientObj);
             ReleaseCom(device);
@@ -317,16 +386,20 @@ public sealed class CaptureThread : IDisposable
         }
     }
 
-    private static readonly byte[] SilenceScratch = new byte[64 * 1024];
-
-    private void WriteSilence(long frames, int blockAlign)
+    private void ReportFailure(Exception exception)
     {
-        long bytesRemaining = frames * blockAlign;
-        while (bytesRemaining > 0)
+        if (Interlocked.CompareExchange(ref _threadException, exception, null) != null) return;
+
+        _formatReady.Set();
+        _captureStarted.Set();
+        try
         {
-            int chunk = (int)Math.Min(bytesRemaining, SilenceScratch.Length);
-            _ringBuffer.TryWrite(SilenceScratch.AsSpan(0, chunk));
-            bytesRemaining -= chunk;
+            Faulted?.Invoke(exception);
+        }
+        catch
+        {
+            // A status observer must never prevent the capture thread from
+            // releasing its COM objects and waking the writer.
         }
     }
 
@@ -335,5 +408,5 @@ public sealed class CaptureThread : IDisposable
         if (o != null && Marshal.IsComObject(o)) Marshal.ReleaseComObject(o);
     }
 
-    public void Dispose() => Stop();
+    public void Dispose() => StopForFinalization();
 }

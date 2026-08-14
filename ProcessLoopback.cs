@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace WasapiRecorder;
 
-// Process-specific WASAPI loopback capture (Windows 10 2004 / build 19041+).
+// Process-specific WASAPI loopback capture (Windows build 20348+).
 //
 // Plain WASAPI loopback (NativeAudio.cs / the default path in CaptureThread)
 // captures the whole default render device's mix -- every app's audio,
@@ -122,6 +122,13 @@ internal static class ProcessLoopback
     /// </summary>
     public static object ActivateProcessLoopbackAudioClient(uint processId, bool includeProcessTree)
     {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 20348))
+        {
+            throw new PlatformNotSupportedException(
+                "Single-app process loopback capture requires Windows build 20348 or later. " +
+                "No system-mix fallback was used.");
+        }
+
         var activationParams = new AUDIOCLIENT_ACTIVATION_PARAMS
         {
             ActivationType = AUDIOCLIENT_ACTIVATION_TYPE.AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
