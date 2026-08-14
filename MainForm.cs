@@ -12,7 +12,6 @@ public sealed class MainForm : Form
 {
     private static readonly int[] BitrateChoicesKbps = { 128, 160, 192, 256, 320 };
     private const int DefaultBitrateKbps = 320;
-    private const string AutoSourceLabel = "Auto (currently playing)";
 
     private readonly TextBox _outputDirBox;
     private readonly Button _browseButton;
@@ -73,8 +72,15 @@ public sealed class MainForm : Form
         };
 
         _sourceLabel = new Label { Left = 12, Top = 86, Width = 50, Text = "Source:" };
-        _sourceCombo = new ComboBox { Left = 66, Top = 82, Width = 300, DropDownStyle = ComboBoxStyle.DropDownList };
-        _sourceCombo.Items.Add(AutoSourceLabel);
+        _sourceCombo = new ComboBox
+        {
+            Left = 66,
+            Top = 82,
+            Width = 300,
+            DropDownWidth = 360,
+            DropDownStyle = ComboBoxStyle.DropDownList,
+        };
+        _sourceCombo.Items.Add(AudioSourceOption.Auto);
         _sourceCombo.SelectedIndex = 0;
         _sourceCombo.DropDown += (_, _) => RefreshSourceList();
 
@@ -116,6 +122,10 @@ public sealed class MainForm : Form
         {
             if (IsHandleCreated && !IsDisposed) BeginInvoke(RefreshSourceList);
         };
+        _gsmtcTracker.TrackChanged += _ =>
+        {
+            if (IsHandleCreated && !IsDisposed) BeginInvoke(RefreshSourceList);
+        };
 
         FormClosing += MainForm_FormClosing;
         Load += MainForm_Load;
@@ -131,7 +141,7 @@ public sealed class MainForm : Form
         _settings.OutputDirectory = _outputDirBox.Text;
         _settings.BitrateKbps = BitrateChoicesKbps[_qualityCombo.SelectedIndex];
         _settings.DeleteWavAfterEncode = _deleteWavCheckBox.Checked;
-        _settings.PreferredSource = _sourceCombo.SelectedIndex > 0 ? _sourceCombo.SelectedItem as string : null;
+        _settings.PreferredSource = SelectedSourceId;
 
         if (!_settings.Save(out string? error))
         {
@@ -175,7 +185,7 @@ public sealed class MainForm : Form
             // the user currently has selected instead.
             if (_settings.PreferredSource != null)
             {
-                int index = _sourceCombo.Items.IndexOf(_settings.PreferredSource);
+                int index = FindSourceIndex(_settings.PreferredSource);
                 if (index >= 0) _sourceCombo.SelectedIndex = index;
             }
 
@@ -196,15 +206,16 @@ public sealed class MainForm : Form
     /// </summary>
     private void RefreshSourceList()
     {
-        string? previousSelection = _sourceCombo.SelectedIndex > 0 ? _sourceCombo.SelectedItem as string : null;
+        string? previousSelection = SelectedSourceId;
         var sources = _gsmtcTracker.GetAvailableSourceIds();
 
         _sourceCombo.BeginUpdate();
         _sourceCombo.Items.Clear();
-        _sourceCombo.Items.Add(AutoSourceLabel);
-        foreach (string id in sources) _sourceCombo.Items.Add(id);
+        _sourceCombo.Items.Add(AudioSourceOption.Auto);
+        TrackInfo? currentTrack = _gsmtcTracker.CurrentTrack;
+        foreach (string id in sources) _sourceCombo.Items.Add(AudioSourceOption.FromSourceId(id, currentTrack));
 
-        int index = previousSelection != null ? _sourceCombo.Items.IndexOf(previousSelection) : -1;
+        int index = previousSelection != null ? FindSourceIndex(previousSelection) : -1;
         _sourceCombo.SelectedIndex = index >= 0 ? index : 0;
         _sourceCombo.EndUpdate();
     }
@@ -246,20 +257,34 @@ public sealed class MainForm : Form
         _deleteWavCheckBox.Enabled = false;
         _sourceCombo.Enabled = false;
 
-        string? preferredSource = _sourceCombo.SelectedIndex > 0 ? _sourceCombo.SelectedItem as string : null;
+        string? preferredSource = SelectedSourceId;
         if (preferredSource != null && !_gsmtcTracker.GetAvailableSourceIds().Contains(preferredSource, StringComparer.OrdinalIgnoreCase))
         {
-            AppendLog($"Waiting for {preferredSource} to report media (it may not be playing yet)...");
+            AppendLog($"Waiting for {AudioSourceDisplayName.GetDisplayName(preferredSource)} to report media (it may not be playing yet)...");
         }
         _gsmtcTracker.SetPreferredSource(preferredSource);
 
         int bitrateKbps = BitrateChoicesKbps[_qualityCombo.SelectedIndex];
-        var recorder = new Recorder(_gsmtcTracker, _outputDirBox.Text, bitrateKbps, _deleteWavCheckBox.Checked, preferredSource);
-        recorder.LogEmitted += OnRecorderLog;
+        Recorder? recorder = null;
 
         try
         {
+            // Construction resolves an explicit source PID and deliberately
+            // fails before creating a session if isolation is unavailable.
+            recorder = new Recorder(
+                _gsmtcTracker,
+                _outputDirBox.Text,
+                bitrateKbps,
+                _deleteWavCheckBox.Checked,
+                preferredSource,
+                SelectedSourceProcessName);
+            recorder.LogEmitted += OnRecorderLog;
+            recorder.CaptureFailed += OnRecorderCaptureFailed;
             await recorder.StartAsync();
+            if (!recorder.IsRecording)
+            {
+                throw new InvalidOperationException("Audio capture stopped during startup.", recorder.CaptureFailure);
+            }
             _recorder = recorder;
             _statusLabel.Text = "Status: Recording";
             _statusLabel.ForeColor = Color.DarkRed;
@@ -269,8 +294,12 @@ public sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            recorder.LogEmitted -= OnRecorderLog;
-            await recorder.DisposeAsync();
+            if (recorder != null)
+            {
+                recorder.LogEmitted -= OnRecorderLog;
+                recorder.CaptureFailed -= OnRecorderCaptureFailed;
+                await DisposeRecorderAsync(recorder);
+            }
             MessageBox.Show(this, $"Failed to start recording:\n{ex.Message}", "Error",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             _outputDirBox.Enabled = true;
@@ -310,7 +339,8 @@ public sealed class MainForm : Form
         finally
         {
             recorder.LogEmitted -= OnRecorderLog;
-            await recorder.DisposeAsync();
+            recorder.CaptureFailed -= OnRecorderCaptureFailed;
+            await DisposeRecorderAsync(recorder);
         }
 
         _statusLabel.Text = "Status: Idle";
@@ -333,11 +363,30 @@ public sealed class MainForm : Form
 
         var track = recorder.CurrentTrack;
         _nowPlayingLabel.Text = track?.Title != null
-            ? $"Now playing: {track.Artist} - {track.Title} ({track.SourceAppId})"
+            ? $"Now playing: {track.Artist} - {track.Title} ({AudioSourceDisplayName.GetDisplayName(track.SourceAppId)})"
             : "Now playing: (no GSMTC session)";
 
         _statsLabel.Text = $"Overruns: {recorder.OverrunCount}  |  Discontinuities: {recorder.DiscontinuityCount}";
         _statsLabel.ForeColor = recorder.OverrunCount > 0 ? Color.DarkOrange : SystemColors.ControlText;
+    }
+
+    private string? SelectedSourceId
+        => (_sourceCombo.SelectedItem as AudioSourceOption)?.SourceAppId;
+
+    private string? SelectedSourceProcessName
+        => (_sourceCombo.SelectedItem as AudioSourceOption)?.ProcessName;
+
+    private int FindSourceIndex(string sourceAppId)
+    {
+        for (int index = 0; index < _sourceCombo.Items.Count; index++)
+        {
+            if (_sourceCombo.Items[index] is AudioSourceOption option &&
+                string.Equals(option.SourceAppId, sourceAppId, StringComparison.OrdinalIgnoreCase))
+            {
+                return index;
+            }
+        }
+        return -1;
     }
 
     private void OnRecorderLog(string message)
@@ -349,6 +398,43 @@ public sealed class MainForm : Form
         else
         {
             AppendLog(message);
+        }
+    }
+
+    private void OnRecorderCaptureFailed(Recorder recorder, Exception exception)
+    {
+        if (InvokeRequired)
+        {
+            if (IsHandleCreated && !IsDisposed)
+            {
+                BeginInvoke(() => OnRecorderCaptureFailed(recorder, exception));
+            }
+            return;
+        }
+
+        if (!ReferenceEquals(_recorder, recorder)) return;
+
+        _refreshTimer.Stop();
+        _statusLabel.Text = "Status: Capture failed — finalizing...";
+        _statusLabel.ForeColor = Color.DarkRed;
+        AppendLog($"Audio capture failed: {exception.Message}. Finalizing the current WAV file.");
+        MessageBox.Show(this,
+            $"Audio capture stopped unexpectedly. The current recording will be finalized.\n\n{exception.Message}",
+            "Recording stopped",
+            MessageBoxButtons.OK,
+            MessageBoxIcon.Error);
+        _ = StopRecordingAsync();
+    }
+
+    private async Task DisposeRecorderAsync(Recorder recorder)
+    {
+        try
+        {
+            await recorder.DisposeAsync();
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"Recorder cleanup was incomplete: {ex.Message}");
         }
     }
 

@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "dgSpecHash": "zNt7U7HtN5A=",
+  "success": true,
+  "projectFilePath": "D:\\Wasapi-Recorder-Prototype\\tests\\WasapiRecorderPrototype.LiveTests\\WasapiRecorderPrototype.LiveTests.csproj",
+  "expectedPackageFiles": [
+    "C:\\Users\\Goliath\\.nuget\\packages\\microsoft.windows.sdk.net.ref\\10.0.19041.57\\microsoft.windows.sdk.net.ref.10.0.19041.57.nupkg.sha512"
+  ],
+  "logs": []
+}

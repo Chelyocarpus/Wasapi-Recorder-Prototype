@@ -7,6 +7,15 @@ namespace WasapiRecorder;
 public sealed record TrackInfo(string? SourceAppId, string? Title, string? Artist);
 
 /// <summary>
+/// One atomic read of the cached metadata and its matching thumbnail handle.
+/// Keeping the thumbnail reference with the snapshot prevents delayed file
+/// I/O from accidentally saving a later track's artwork.
+/// </summary>
+internal sealed record MetadataCapture(
+    MetadataSnapshot Snapshot,
+    IRandomAccessStreamReference? Thumbnail);
+
+/// <summary>
 /// Event-driven GSMTC (System Media Transport Controls) tracker.
 ///
 /// Design constraints this class exists to satisfy:
@@ -214,7 +223,7 @@ public sealed class GsmtcTracker : IAsyncDisposable
     /// track-split boundary, never from the hot capture path or the
     /// debounce/poll callbacks above.
     /// </summary>
-    public Task<MetadataSnapshot> CaptureMetadataAsync()
+    internal MetadataCapture CaptureMetadata(TrackInfo? identityOverride = null)
     {
         TrackInfo? track;
         GlobalSystemMediaTransportControlsSessionMediaProperties? props;
@@ -223,6 +232,8 @@ public sealed class GsmtcTracker : IAsyncDisposable
             track = _cachedTrack;
             props = _cachedProperties;
         }
+
+        track = identityOverride ?? track;
 
         var snapshot = new MetadataSnapshot
         {
@@ -236,8 +247,11 @@ public sealed class GsmtcTracker : IAsyncDisposable
             CapturedAt = DateTimeOffset.UtcNow,
         };
 
-        return Task.FromResult(snapshot);
+        return new MetadataCapture(snapshot, props?.Thumbnail);
     }
+
+    public Task<MetadataSnapshot> CaptureMetadataAsync()
+        => Task.FromResult(CaptureMetadata().Snapshot);
 
     /// <summary>
     /// Writes the currently cached thumbnail (if any) to
@@ -247,15 +261,18 @@ public sealed class GsmtcTracker : IAsyncDisposable
     /// </summary>
     public async Task<string?> SaveThumbnailAsync(string outputDirectory, string baseFileName)
     {
-        IRandomAccessStreamReference? thumbnail;
-        lock (_cacheLock)
-        {
-            thumbnail = _cachedProperties?.Thumbnail;
-        }
-        if (thumbnail == null) return null;
+        return await SaveThumbnailAsync(CaptureMetadata(), outputDirectory, baseFileName);
+    }
+
+    internal async Task<string?> SaveThumbnailAsync(
+        MetadataCapture capture,
+        string outputDirectory,
+        string baseFileName)
+    {
+        if (capture.Thumbnail == null) return null;
 
         string thumbPath = Path.Combine(outputDirectory, baseFileName + ".cover.jpg");
-        return await TrySaveThumbnailAsync(thumbnail, thumbPath) ? thumbPath : null;
+        return await TrySaveThumbnailAsync(capture.Thumbnail, thumbPath) ? thumbPath : null;
     }
 
     private static async Task<bool> TrySaveThumbnailAsync(IRandomAccessStreamReference thumbnailRef, string destPath)

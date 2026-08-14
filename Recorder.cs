@@ -46,13 +46,21 @@ public sealed class Recorder : IAsyncDisposable
     private int _segmentIndex;
     private readonly HashSet<string> _usedBaseNames = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _reservedMp3Paths = new(StringComparer.OrdinalIgnoreCase);
-    private readonly List<Task<bool>> _pendingEncodes = new();
+    private readonly PostCaptureEncodeQueue _encodeQueue = new();
     private readonly List<(string WavPath, MetadataSnapshot Meta)> _finishedSegments = new();
+    private readonly object _segmentLock = new();
+    private readonly List<Task> _pendingSplitFinalizations = new();
+    private Task _currentMetadataTask = Task.CompletedTask;
+    private volatile bool _acceptTrackChanges;
 
     /// <summary>Raised for every status line, in addition to (not instead of) Console.WriteLine.</summary>
     public event Action<string>? LogEmitted;
 
+    /// <summary>Raised when capture or WAV writing stops unexpectedly while a recording is active.</summary>
+    public event Action<Recorder, Exception>? CaptureFailed;
+
     public bool IsRecording => _captureIsRunning;
+    public Exception? CaptureFailure => _capture.Failure;
     public TrackInfo? CurrentTrack => _gsmtc.CurrentTrack;
     public long OverrunCount => _ringBuffer.OverrunCount;
     public long DiscontinuityCount => _capture.DiscontinuityCount;
@@ -74,24 +82,39 @@ public sealed class Recorder : IAsyncDisposable
     /// mechanisms that happen to take the same input string. Null/empty
     /// means "auto" (default-device loopback, the whole system mix).
     /// </summary>
-    public Recorder(GsmtcTracker gsmtc, string outputRootDir, int mp3BitrateKbps = 320, bool deleteWavAfterEncode = false, string? sourceAppId = null)
+    public Recorder(
+        GsmtcTracker gsmtc,
+        string outputRootDir,
+        int mp3BitrateKbps = 320,
+        bool deleteWavAfterEncode = false,
+        string? sourceAppId = null,
+        string? sourceProcessName = null)
     {
         _gsmtc = gsmtc;
         _finalOutputDir = outputRootDir;
         _mp3BitrateKbps = mp3BitrateKbps;
         _deleteWavAfterEncode = deleteWavAfterEncode;
         _requestedSourceAppId = string.IsNullOrWhiteSpace(sourceAppId) ? null : sourceAppId;
-        Directory.CreateDirectory(outputRootDir);
 
-        _sessionDir = Path.Combine(outputRootDir, DateTime.Now.ToString("yyyyMMdd_HHmmss"));
-        Directory.CreateDirectory(_sessionDir);
-
-        if (_requestedSourceAppId != null &&
-            ProcessAudioTarget.TryResolveProcessId(_requestedSourceAppId, out uint pid, out string? processName))
+        if (_requestedSourceAppId != null)
         {
+            bool resolved = !string.IsNullOrWhiteSpace(sourceProcessName)
+                ? ProcessAudioTarget.TryResolveProcessId(sourceProcessName + ".exe", out uint pid, out string? processName)
+                : ProcessAudioTarget.TryResolveProcessId(_requestedSourceAppId, out pid, out processName);
+            if (!resolved)
+            {
+                throw new InvalidOperationException(
+                    $"Cannot isolate audio for '{_requestedSourceAppId}' because its running process could not be resolved. " +
+                    "No recording was started. Start that app and try again, or explicitly select Auto to record the system mix.");
+            }
             _targetProcessId = pid;
             _targetProcessName = processName;
         }
+
+        Directory.CreateDirectory(outputRootDir);
+        _sessionDir = Path.Combine(outputRootDir, DateTime.Now.ToString("yyyyMMdd_HHmmss"));
+        Directory.CreateDirectory(_sessionDir);
+        Cleanup.CreateSessionMarker(_sessionDir);
 
         // 48kHz stereo float32 = ~384 KB/sec; 30s gives ~11.5MB of headroom.
         // Actual capacity is recalculated once the real mix format is known,
@@ -99,12 +122,19 @@ public sealed class Recorder : IAsyncDisposable
         int approxBytesPerSecond = 48_000 * 2 * 4;
         _ringBuffer = new RingBuffer(approxBytesPerSecond * RingBufferSeconds);
         _capture = new CaptureThread(_ringBuffer, _dataAvailable, _targetProcessId, includeProcessTree: true);
+        _capture.Faulted += OnCaptureFaulted;
     }
 
     public async Task StartAsync()
     {
         _gsmtc.TrackChanged += OnTrackChanged;
         _gsmtc.SetRecordingActive(true);
+
+        // Fail before opening a capture stream if the mandatory track-end
+        // encoder is missing or broken. This avoids completing a long
+        // recording only to discover that MP3 output was never possible.
+        string ffmpegVersion = await Mp3Encoder.VerifyAvailableAsync().ConfigureAwait(false);
+        Log($"MP3 encoder ready: {ffmpegVersion}");
 
         _capture.Start(); // negotiates format only; does NOT start the audio stream yet
         var format = _capture.Format!;
@@ -113,26 +143,37 @@ public sealed class Recorder : IAsyncDisposable
         {
             Log($"Audio isolated to '{_targetProcessName}' (PID {pid2}) and its child processes.");
         }
-        else if (_requestedSourceAppId != null)
-        {
-            Log($"WARNING: Could not resolve '{_requestedSourceAppId}' to a running process for audio isolation " +
-                "-- recording the full system mix instead (all apps' audio will be captured).");
-        }
-
         _writer = new WavWriter(_ringBuffer, _dataAvailable, format, captureRunning: () => _captureIsRunning);
+        _writer.Faulted += OnWriterFaulted;
 
-        _currentSnapshot = await _gsmtc.CaptureMetadataAsync();
+        MetadataCapture initialMetadata = _gsmtc.CaptureMetadata();
+        _currentSnapshot = initialMetadata.Snapshot;
         _currentBaseName = ComputeBaseName(_currentSnapshot);
-        _currentSnapshot.ThumbnailPath = await _gsmtc.SaveThumbnailAsync(_sessionDir, _currentBaseName);
 
         string wavPath = SegmentPath(_currentBaseName, "wav");
         _writer.Start(wavPath); // pre-opens file + placeholder header, starts drain thread
-        SaveSnapshotJson(_currentSnapshot, _currentBaseName);
+
+        // Thumbnail/JSON work is deliberately not awaited here. The writer is
+        // ready, so begin capture immediately and persist metadata in parallel.
+        _currentMetadataTask = Task.Run(() => PersistMetadataAsync(initialMetadata, _currentBaseName));
 
         // Only now, with the output file open and the writer thread already
         // draining, do we let the capture thread call IAudioClient::Start().
         _captureIsRunning = true;
-        _capture.BeginCapture();
+        _acceptTrackChanges = true;
+        try
+        {
+            _capture.BeginCapture();
+        }
+        catch
+        {
+            _acceptTrackChanges = false;
+            throw;
+        }
+        if (!_captureIsRunning)
+        {
+            throw new InvalidOperationException("WASAPI capture stopped during recording startup.", CaptureFailure);
+        }
 
         Log($"Recording started. Format: {format.SampleRate}Hz {format.Channels}ch {format.BitsPerSample}bit. " +
             $"Ring buffer: {_ringBuffer.CapacityBytes / (1024 * 1024)} MB.");
@@ -143,28 +184,66 @@ public sealed class Recorder : IAsyncDisposable
     }
 
     private volatile bool _captureIsRunning;
+    private readonly object _stopTaskLock = new();
+    private Task? _stopTask;
+
+    private void OnCaptureFaulted(Exception exception)
+    {
+        // This callback runs on the capture worker. Publish the failed state
+        // immediately, but move joins, disk finalization, and encoding to a
+        // separate task so the worker can finish releasing its COM objects.
+        _captureIsRunning = false;
+        if (_writer != null)
+        {
+            Task stopTask = StopAsync();
+            _ = ObserveAutomaticStopAsync(stopTask);
+        }
+
+        try
+        {
+            CaptureFailed?.Invoke(this, exception);
+        }
+        catch
+        {
+            // A UI/status observer must not interfere with finalization.
+        }
+    }
+
+    private void OnWriterFaulted(Exception exception)
+    {
+        _captureIsRunning = false;
+        Task stopTask = StopAsync();
+        _ = ObserveAutomaticStopAsync(stopTask);
+
+        try
+        {
+            CaptureFailed?.Invoke(this, new IOException("WAV writing stopped unexpectedly.", exception));
+        }
+        catch
+        {
+            // A UI/status observer must not interfere with finalization.
+        }
+    }
+
+    private async Task ObserveAutomaticStopAsync(Task stopTask)
+    {
+        try
+        {
+            await stopTask.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log($"ERROR: Recording cleanup after capture failure was incomplete: {ex.Message}");
+        }
+    }
 
     private void OnTrackChanged(TrackInfo newTrack)
     {
-        // Fire-and-forget is intentional: GSMTC events arrive on a callback
-        // thread we don't want to block, and the split itself is async I/O.
-        _ = Task.Run(() => SplitSegmentAsync(newTrack));
-    }
-
-    private readonly SemaphoreSlim _splitLock = new(1, 1);
-    private volatile bool _stopping;
-
-    private async Task SplitSegmentAsync(TrackInfo newTrack)
-    {
-        await _splitLock.WaitAsync();
-        try
+        string? changeLog = null;
+        Exception? splitError = null;
+        lock (_segmentLock)
         {
-            // _stopping is set before StopAsync ever attempts to acquire this
-            // lock, so this check is race-free regardless of which of the two
-            // wins the lock: if StopAsync already flagged intent to stop, no
-            // further split may mutate _pendingEncodes / _segmentIndex, which
-            // is what StopAsync reads right after releasing the lock.
-            if (_stopping) return;
+            if (_stopping || !_acceptTrackChanges || _writer == null) return;
 
             if (_currentSnapshot != null &&
                 _currentSnapshot.Title == newTrack.Title &&
@@ -173,30 +252,86 @@ public sealed class Recorder : IAsyncDisposable
                 return; // stale event, nothing actually changed
             }
 
-            Log($"Track changed -> {newTrack.Artist} - {newTrack.Title}. Splitting segment.");
+            WavWriter.SplitMarker? marker = null;
+            try
+            {
+                // This is the timing-critical control operation: while the
+                // writer is excluded from consuming another chunk, snapshot
+                // the producer's accepted-frame counter and enqueue a marker.
+                marker = _writer.MarkSplitBoundary();
 
-            string finishedBaseName = _currentBaseName!;
-            string finishedWav = SegmentPath(finishedBaseName, "wav");
-            var finishedMeta = _currentSnapshot!;
+                string finishedBaseName = _currentBaseName!;
+                string finishedWav = SegmentPath(finishedBaseName, "wav");
+                MetadataSnapshot finishedMeta = _currentSnapshot!;
+                Task finishedMetadataTask = _currentMetadataTask;
 
-            _segmentIndex++;
-            var nextSnapshot = await _gsmtc.CaptureMetadataAsync();
-            string nextBaseName = ComputeBaseName(nextSnapshot);
-            nextSnapshot.ThumbnailPath = await _gsmtc.SaveThumbnailAsync(_sessionDir, nextBaseName);
+                _segmentIndex++;
+                MetadataCapture nextMetadata = _gsmtc.CaptureMetadata(newTrack);
+                string nextBaseName = ComputeBaseName(nextMetadata.Snapshot);
+                string nextWav = SegmentPath(nextBaseName, "wav");
 
-            string nextWav = SegmentPath(nextBaseName, "wav");
-            _writer!.SwitchTo(nextWav);
+                _writer.CompleteSplit(marker, nextWav);
 
-            _currentSnapshot = nextSnapshot;
-            _currentBaseName = nextBaseName;
-            SaveSnapshotJson(_currentSnapshot, nextBaseName);
+                _currentSnapshot = nextMetadata.Snapshot;
+                _currentBaseName = nextBaseName;
+                _currentMetadataTask = Task.Run(() => PersistMetadataAsync(nextMetadata, nextBaseName));
 
+                Task finalization = Task.Run(() => FinalizeSplitAsync(
+                    marker.Completion,
+                    finishedMetadataTask,
+                    finishedWav,
+                    finishedBaseName,
+                    finishedMeta));
+                _pendingSplitFinalizations.Add(finalization);
+                changeLog = $"Track changed -> {newTrack.Artist} - {newTrack.Title}. " +
+                    $"Split marked at frame {marker.BoundaryFrame}.";
+            }
+            catch (Exception ex)
+            {
+                if (marker != null) _writer.CancelSplit(marker);
+                splitError = ex;
+            }
+        }
+
+        if (changeLog != null) Log(changeLog);
+        if (splitError != null) Log($"ERROR: Could not schedule track split: {splitError.Message}");
+    }
+
+    private volatile bool _stopping;
+
+    private async Task PersistMetadataAsync(MetadataCapture capture, string baseName)
+    {
+        capture.Snapshot.ThumbnailPath = await _gsmtc.SaveThumbnailAsync(capture, _sessionDir, baseName)
+            .ConfigureAwait(false);
+        SaveSnapshotJson(capture.Snapshot, baseName);
+    }
+
+    private async Task FinalizeSplitAsync(
+        Task<WavWriter.CompletedSegment> writerCompletion,
+        Task finishedMetadataTask,
+        string finishedWav,
+        string finishedBaseName,
+        MetadataSnapshot finishedMeta)
+    {
+        await writerCompletion.ConfigureAwait(false);
+
+        Exception? metadataError = null;
+        try
+        {
+            await finishedMetadataTask.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            metadataError = new InvalidOperationException(
+                $"Could not persist metadata for {Path.GetFileName(finishedWav)}.", ex);
+        }
+
+        lock (_segmentLock)
+        {
             QueueOrDiscardSegment(finishedWav, finishedBaseName, finishedMeta);
         }
-        finally
-        {
-            _splitLock.Release();
-        }
+
+        if (metadataError != null) throw metadataError;
     }
 
     /// <summary>
@@ -214,12 +349,12 @@ public sealed class Recorder : IAsyncDisposable
             return;
         }
 
-        // Reserved now (synchronously, under _splitLock) rather than inside
-        // the async encode task, so two segments racing to encode can never
-        // pick the same not-yet-existing MP3 path in the shared output root.
+        // The WAV header and matching metadata are complete at this point.
+        // Queue it for the one bounded background worker; if another track is
+        // already encoding, this segment waits without blocking capture.
         string mp3Path = ReserveMp3Path(baseName);
         _finishedSegments.Add((wavPath, meta));
-        _pendingEncodes.Add(EncodeSegmentAsync(wavPath, mp3Path, meta));
+        _encodeQueue.Enqueue(wavPath, () => EncodeSegmentAsync(wavPath, mp3Path, meta));
     }
 
     /// <summary>
@@ -244,7 +379,19 @@ public sealed class Recorder : IAsyncDisposable
         var info = new FileInfo(wavPath);
         if (!info.Exists) return true;
 
-        long dataBytes = info.Length - 44; // 44-byte WAV header
+        WavWriter.CompletedSegment? completed = _writer?.CompletedSegments
+            .LastOrDefault(segment => string.Equals(segment.Path, wavPath, StringComparison.OrdinalIgnoreCase));
+        long dataBytes;
+        if (completed != null)
+        {
+            dataBytes = completed.BytesWritten;
+        }
+        else
+        {
+            AudioFormat? fallbackFormat = _capture.Format;
+            if (fallbackFormat == null) return false;
+            dataBytes = info.Length - WavWriter.GetHeaderSize(fallbackFormat);
+        }
         if (dataBytes <= 0) return true;
 
         var format = _capture.Format;
@@ -278,7 +425,20 @@ public sealed class Recorder : IAsyncDisposable
 
     private async Task<bool> EncodeSegmentAsync(string wavPath, string mp3Path, MetadataSnapshot meta)
     {
-        bool success = await Mp3Encoder.EncodeAsync(wavPath, mp3Path, meta, _mp3BitrateKbps);
+        Log($"Encoding finalized track in background: {Path.GetFileName(wavPath)} -> {Path.GetFileName(mp3Path)}");
+        bool success;
+        try
+        {
+            success = await Mp3Encoder.EncodeAsync(wavPath, mp3Path, meta, _mp3BitrateKbps)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            Log($"ERROR: MP3 encode failed for {Path.GetFileName(wavPath)}: {ex.Message}");
+            throw;
+        }
+
+        Log($"Created MP3: {mp3Path}");
 
         if (success && _deleteWavAfterEncode)
         {
@@ -289,29 +449,140 @@ public sealed class Recorder : IAsyncDisposable
         return success;
     }
 
-    public async Task StopAsync()
+    public Task StopAsync()
     {
-        _stopping = true; // must be set before acquiring the lock -- see SplitSegmentAsync
-        await _splitLock.WaitAsync();
+        lock (_stopTaskLock)
+        {
+            if (_stopTask == null)
+            {
+                // Publish stop intent before scheduling cleanup so a GSMTC
+                // callback cannot slip in and start another segment.
+                lock (_segmentLock)
+                {
+                    _stopping = true;
+                    _acceptTrackChanges = false;
+                }
+                _stopTask = Task.Run(StopCoreAsync);
+            }
+            return _stopTask;
+        }
+    }
+
+    private async Task StopCoreAsync()
+    {
+        var errors = new List<Exception>();
+
         try
         {
-            _capture.Stop();
-            _captureIsRunning = false;
-            _writer!.Stop();
-            _gsmtc.SetRecordingActive(false);
-
-            string lastWav = SegmentPath(_currentBaseName!, "wav");
-            if (_currentSnapshot != null && File.Exists(lastWav))
-            {
-                QueueOrDiscardSegment(lastWav, _currentBaseName!, _currentSnapshot);
-            }
+            // The original worker exception is already published through
+            // CaptureFailed/CaptureFailure. Join without rethrowing it so
+            // finalization can report only cleanup failures.
+            _capture.StopForFinalization();
+        }
+        catch (Exception ex)
+        {
+            errors.Add(new InvalidOperationException("WASAPI capture did not stop cleanly.", ex));
         }
         finally
         {
-            _splitLock.Release();
+            _captureIsRunning = false;
         }
 
-        bool[] results = await Task.WhenAll(_pendingEncodes);
+        bool writerFinalized = _writer == null;
+        if (_writer != null)
+        {
+            try
+            {
+                _writer.Stop();
+                writerFinalized = true;
+            }
+            catch (Exception ex)
+            {
+                writerFinalized = _writer.FinalizationCompleted;
+                errors.Add(new InvalidOperationException("WAV writer did not finalize cleanly.", ex));
+            }
+        }
+
+        try
+        {
+            _gsmtc.SetRecordingActive(false);
+        }
+        catch (Exception ex)
+        {
+            errors.Add(new InvalidOperationException("Could not reset media-session recording state.", ex));
+        }
+
+        Task[] splitFinalizations;
+        Task currentMetadataTask;
+        string? currentBaseName;
+        MetadataSnapshot? currentSnapshot;
+        lock (_segmentLock)
+        {
+            splitFinalizations = _pendingSplitFinalizations.ToArray();
+            currentMetadataTask = _currentMetadataTask;
+            currentBaseName = _currentBaseName;
+            currentSnapshot = _currentSnapshot;
+        }
+
+        if (splitFinalizations.Length > 0)
+        {
+            try
+            {
+                await Task.WhenAll(splitFinalizations).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                errors.Add(new InvalidOperationException("One or more track splits did not finalize cleanly.", ex));
+            }
+        }
+
+        try
+        {
+            await currentMetadataTask.ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            errors.Add(new InvalidOperationException("Could not persist metadata for the final segment.", ex));
+        }
+
+        if (writerFinalized && currentBaseName != null && currentSnapshot != null)
+        {
+            string lastWav = SegmentPath(currentBaseName, "wav");
+            if (File.Exists(lastWav))
+            {
+                try
+                {
+                    lock (_segmentLock)
+                    {
+                        QueueOrDiscardSegment(lastWav, currentBaseName, currentSnapshot);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    errors.Add(new InvalidOperationException("Could not queue the final recording segment.", ex));
+                }
+            }
+        }
+
+        // Stop accepting work, then await the one worker. It may already have
+        // converted earlier track splits while capture continued; the final
+        // segment is guaranteed complete before this returns.
+        IReadOnlyList<PostCaptureEncodeQueue.Outcome> encodeOutcomes =
+            await _encodeQueue.CompleteAndDrainAsync().ConfigureAwait(false);
+        foreach (PostCaptureEncodeQueue.Outcome outcome in encodeOutcomes)
+        {
+            if (outcome.Exception != null)
+            {
+                errors.Add(new InvalidOperationException(
+                    $"MP3 encode failed unexpectedly for {Path.GetFileName(outcome.Description)}.", outcome.Exception));
+            }
+            else if (!outcome.Success)
+            {
+                errors.Add(new InvalidOperationException(
+                    $"MP3 encoding returned no output for {Path.GetFileName(outcome.Description)}."));
+            }
+        }
+        bool[] results = encodeOutcomes.Select(outcome => outcome.Success).ToArray();
 
         // _writer.CompletedSegments includes segments QueueOrDiscardSegment
         // already deleted for being too short -- only report the ones that
@@ -320,7 +591,7 @@ public sealed class Recorder : IAsyncDisposable
 
         Log("---- Recording summary ----");
         Log($"Segments: {_finishedSegments.Count}");
-        foreach (var seg in _writer!.CompletedSegments.Where(s => keptPaths.Contains(s.Path)))
+        foreach (var seg in (_writer?.CompletedSegments ?? Array.Empty<WavWriter.CompletedSegment>()).Where(s => keptPaths.Contains(s.Path)))
         {
             Log($"  {Path.GetFileName(seg.Path)}: {seg.Duration:mm\\:ss} ({seg.BytesWritten / 1024} KB)");
         }
@@ -329,19 +600,28 @@ public sealed class Recorder : IAsyncDisposable
         long overruns = _ringBuffer.OverrunCount;
         long discontinuities = _capture.DiscontinuityCount;
         long silenceFrames = _capture.SilenceFramesInserted;
+        long timestampGaps = _capture.TimestampGapCount;
+        long unfilledGapFrames = _capture.GapFramesNotInserted;
         if (overruns > 0)
         {
             Log($"WARNING: Recording had {overruns} buffer overruns / possible dropouts.");
         }
         if (discontinuities > 0)
         {
-            Log($"WARNING: WASAPI reported {discontinuities} data discontinuities " +
-                $"({silenceFrames} silence frames inserted to preserve timing).");
+            Log($"WARNING: WASAPI reported {discontinuities} data discontinuities.");
         }
-        if (overruns == 0 && discontinuities == 0)
+        if (timestampGaps > 0)
         {
-            Log("No overruns or discontinuities detected.");
+            Log($"Packet timestamps reported {timestampGaps} gap(s): {silenceFrames} silence frames inserted, " +
+                $"{unfilledGapFrames} frames left unfilled.");
         }
+        if (overruns == 0 && discontinuities == 0 && timestampGaps == 0)
+        {
+            Log("No overruns, discontinuities, or packet-position gaps detected.");
+        }
+
+        if (errors.Count == 1) throw errors[0];
+        if (errors.Count > 1) throw new AggregateException("Recording stopped with multiple cleanup errors.", errors);
     }
 
     /// <summary>
@@ -393,13 +673,42 @@ public sealed class Recorder : IAsyncDisposable
         LogEmitted?.Invoke(message);
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
         // _gsmtc is owned by the caller (see constructor) -- only unsubscribe,
         // never dispose it here; it's shared across recording sessions.
         _gsmtc.TrackChanged -= OnTrackChanged;
-        _capture.Dispose();
-        _writer?.Dispose();
-        return ValueTask.CompletedTask;
+        _capture.Faulted -= OnCaptureFaulted;
+
+        var errors = new List<Exception>();
+        try
+        {
+            await StopAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            errors.Add(ex);
+        }
+
+        try
+        {
+            _capture.Dispose();
+        }
+        catch (Exception ex)
+        {
+            errors.Add(new InvalidOperationException("Could not dispose WASAPI capture resources.", ex));
+        }
+
+        try
+        {
+            _writer?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            errors.Add(new InvalidOperationException("Could not dispose WAV writer resources.", ex));
+        }
+
+        if (errors.Count == 1) throw errors[0];
+        if (errors.Count > 1) throw new AggregateException("Recorder disposal encountered multiple errors.", errors);
     }
 }

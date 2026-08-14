@@ -33,6 +33,8 @@ internal enum AUDCLNT_STREAMFLAGS : uint
     NONE = 0,
     AUDCLNT_STREAMFLAGS_EVENTCALLBACK = 0x00040000,
     AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY = 0x08000000,
+    AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM = 0x80000000,
 }
 
 [Flags]
@@ -44,7 +46,7 @@ internal enum AUDCLNT_BUFFERFLAGS : uint
     AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR = 0x4,
 }
 
-[StructLayout(LayoutKind.Sequential)]
+[StructLayout(LayoutKind.Sequential, Pack = 2)]
 internal struct WAVEFORMATEX
 {
     public ushort wFormatTag;
@@ -60,13 +62,37 @@ internal struct WAVEFORMATEX
     public const ushort WAVE_FORMAT_EXTENSIBLE = 0xFFFE;
 }
 
+[StructLayout(LayoutKind.Sequential, Pack = 2)]
+internal struct WAVEFORMATEXTENSIBLE
+{
+    public WAVEFORMATEX Format;
+    public ushort wValidBitsPerSample;
+    public uint dwChannelMask;
+    public Guid SubFormat;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct PROPERTYKEY
+{
+    public Guid formatId;
+    public uint propertyId;
+}
+
+[StructLayout(LayoutKind.Explicit, Size = 24)]
+internal struct PROPVARIANT
+{
+    [FieldOffset(0)] public ushort variantType;
+    [FieldOffset(8)] public IntPtr pointerValue;
+}
+
 internal static class ComGuids
 {
     public static readonly Guid CLSID_MMDeviceEnumerator = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
     public static readonly Guid IID_IMMDeviceEnumerator = new("A95664D2-9614-4F35-A746-DE8DB63617E6");
     public static readonly Guid IID_IAudioClient = new("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2");
     public static readonly Guid IID_IAudioCaptureClient = new("C8ADBD64-E71E-48a0-A4DE-185C395CD317");
-    public static readonly Guid IID_IAudioClock = new("CD63314F-3FBA-4a1b-812C-EF96358728E7");
+    public static readonly Guid KSDATAFORMAT_SUBTYPE_PCM = new("00000001-0000-0010-8000-00AA00389B71");
+    public static readonly Guid KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = new("00000003-0000-0010-8000-00AA00389B71");
 }
 
 [ComImport]
@@ -74,18 +100,18 @@ internal static class ComGuids
 [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 internal interface IMMDeviceEnumerator
 {
-    int EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out IntPtr ppDevices);
+    void EnumAudioEndpoints(EDataFlow dataFlow, uint dwStateMask, out IntPtr ppDevices);
 
-    int GetDefaultAudioEndpoint(
+    void GetDefaultAudioEndpoint(
         EDataFlow dataFlow,
         ERole role,
         [MarshalAs(UnmanagedType.Interface)] out IMMDevice ppEndpoint);
 
-    int GetDevice(string pwstrId, [MarshalAs(UnmanagedType.Interface)] out IMMDevice ppDevice);
+    void GetDevice(string pwstrId, [MarshalAs(UnmanagedType.Interface)] out IMMDevice ppDevice);
 
-    int RegisterEndpointNotificationCallback(IntPtr pClient);
+    void RegisterEndpointNotificationCallback(IntPtr pClient);
 
-    int UnregisterEndpointNotificationCallback(IntPtr pClient);
+    void UnregisterEndpointNotificationCallback(IntPtr pClient);
 }
 
 [ComImport]
@@ -93,17 +119,29 @@ internal interface IMMDeviceEnumerator
 [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 internal interface IMMDevice
 {
-    int Activate(
+    void Activate(
         [In] ref Guid iid,
         uint dwClsCtx,
         IntPtr pActivationParams,
         [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
 
-    int OpenPropertyStore(uint stgmAccess, out IntPtr ppProperties);
+    void OpenPropertyStore(uint stgmAccess, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore ppProperties);
 
-    int GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
+    void GetId([MarshalAs(UnmanagedType.LPWStr)] out string ppstrId);
 
-    int GetState(out uint pdwState);
+    void GetState(out uint pdwState);
+}
+
+[ComImport]
+[Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99")]
+[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+internal interface IPropertyStore
+{
+    void GetCount(out uint propertyCount);
+    void GetAt(uint propertyIndex, out PROPERTYKEY key);
+    void GetValue([In] ref PROPERTYKEY key, out PROPVARIANT value);
+    void SetValue([In] ref PROPERTYKEY key, [In] ref PROPVARIANT value);
+    void Commit();
 }
 
 [ComImport]
@@ -111,7 +149,7 @@ internal interface IMMDevice
 [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 internal interface IAudioClient
 {
-    int Initialize(
+    void Initialize(
         AUDCLNT_SHAREMODE shareMode,
         AUDCLNT_STREAMFLAGS streamFlags,
         long hnsBufferDuration,
@@ -119,30 +157,30 @@ internal interface IAudioClient
         IntPtr pFormat,
         IntPtr audioSessionGuid);
 
-    int GetBufferSize(out uint pNumBufferFrames);
+    void GetBufferSize(out uint pNumBufferFrames);
 
-    int GetStreamLatency(out long phnsLatency);
+    void GetStreamLatency(out long phnsLatency);
 
-    int GetCurrentPadding(out uint pNumPaddingFrames);
+    void GetCurrentPadding(out uint pNumPaddingFrames);
 
-    int IsFormatSupported(
+    void IsFormatSupported(
         AUDCLNT_SHAREMODE shareMode,
         IntPtr pFormat,
         out IntPtr ppClosestMatch);
 
-    int GetMixFormat(out IntPtr ppDeviceFormat);
+    void GetMixFormat(out IntPtr ppDeviceFormat);
 
-    int GetDevicePeriod(out long phnsDefaultDevicePeriod, out long phnsMinimumDevicePeriod);
+    void GetDevicePeriod(out long phnsDefaultDevicePeriod, out long phnsMinimumDevicePeriod);
 
-    int Start();
+    void Start();
 
-    int Stop();
+    void Stop();
 
-    int Reset();
+    void Reset();
 
-    int SetEventHandle(IntPtr eventHandle);
+    void SetEventHandle(IntPtr eventHandle);
 
-    int GetService([In] ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
+    void GetService([In] ref Guid riid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
 }
 
 [ComImport]
@@ -150,28 +188,16 @@ internal interface IAudioClient
 [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 internal interface IAudioCaptureClient
 {
-    int GetBuffer(
+    void GetBuffer(
         out IntPtr ppData,
         out uint pNumFramesToRead,
         out AUDCLNT_BUFFERFLAGS pdwFlags,
         out ulong pu64DevicePosition,
         out ulong pu64QPCPosition);
 
-    int ReleaseBuffer(uint numFramesRead);
+    void ReleaseBuffer(uint numFramesRead);
 
-    int GetNextPacketSize(out uint pNumFramesInNextPacket);
-}
-
-[ComImport]
-[Guid("CD63314F-3FBA-4a1b-812C-EF96358728E7")]
-[InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-internal interface IAudioClock
-{
-    int GetFrequency(out ulong pu64Frequency);
-
-    int GetPosition(out ulong pu64Position, out ulong pu64QPCPosition);
-
-    int GetCharacteristics(out uint pdwCharacteristics);
+    void GetNextPacketSize(out uint pNumFramesInNextPacket);
 }
 
 internal static class NativeMethods
@@ -185,9 +211,38 @@ internal static class NativeMethods
         [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
 
     public const uint CLSCTX_ALL = 1 | 2 | 4 | 16;
+    public const uint STGM_READ = 0;
+    public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    public const int ERROR_SUCCESS = 0;
+    public const int ERROR_INSUFFICIENT_BUFFER = 122;
+    public const ushort VT_LPWSTR = 31;
+
+    public static readonly PROPERTYKEY PKEY_AppUserModel_ID = new()
+    {
+        formatId = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+        propertyId = 5,
+    };
+
+    [DllImport("ole32.dll")]
+    public static extern int PropVariantClear(ref PROPVARIANT propVariant);
+
+    [DllImport("shell32.dll", PreserveSig = true)]
+    public static extern int SHGetPropertyStoreForWindow(
+        IntPtr windowHandle,
+        [In] ref Guid interfaceId,
+        [MarshalAs(UnmanagedType.Interface)] out IPropertyStore propertyStore);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern IntPtr CreateEvent(IntPtr lpEventAttributes, bool bManualReset, bool bInitialState, string? lpName);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetApplicationUserModelId(
+        IntPtr processHandle,
+        ref uint applicationUserModelIdLength,
+        [Out] System.Text.StringBuilder? applicationUserModelId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);

@@ -81,6 +81,40 @@ public sealed class RingBuffer
     }
 
     /// <summary>
+    /// Producer-side zero fill for WASAPI silent packets and confirmed packet
+    /// gaps. Clears the ring storage directly, avoiding a scratch-buffer loop.
+    /// Like <see cref="TryWrite"/>, the write is all-or-nothing.
+    /// </summary>
+    public bool TryWriteSilence(int byteCount)
+    {
+        if (byteCount < 0) throw new ArgumentOutOfRangeException(nameof(byteCount));
+        if (byteCount == 0) return true;
+
+        long w = Volatile.Read(ref _writePos);
+        long r = Volatile.Read(ref _readPos);
+        long free = _capacity - (w - r);
+
+        if (byteCount > free)
+        {
+            Interlocked.Increment(ref _overrunCount);
+            Interlocked.Add(ref _totalBytesDropped, byteCount);
+            return false;
+        }
+
+        int start = (int)(w % _capacity);
+        int firstChunk = Math.Min(byteCount, _capacity - start);
+        _buffer.AsSpan(start, firstChunk).Clear();
+        if (firstChunk < byteCount)
+        {
+            _buffer.AsSpan(0, byteCount - firstChunk).Clear();
+        }
+
+        Interlocked.Add(ref _totalBytesWritten, byteCount);
+        Volatile.Write(ref _writePos, w + byteCount);
+        return true;
+    }
+
+    /// <summary>
     /// Consumer side. Copies up to dest.Length bytes into dest and returns
     /// how many bytes were actually available/copied. Never blocks.
     /// </summary>

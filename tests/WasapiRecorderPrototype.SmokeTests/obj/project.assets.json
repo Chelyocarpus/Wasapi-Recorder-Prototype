@@ -1,0 +1,107 @@
+{
+  "version": 3,
+  "targets": {
+    "net9.0-windows10.0.19041": {
+      "WasapiRecorderPrototype/1.0.0": {
+        "type": "project",
+        "framework": ".NETCoreApp,Version=v9.0",
+        "compile": {
+          "bin/placeholder/WasapiRecorderPrototype.dll": {}
+        },
+        "runtime": {
+          "bin/placeholder/WasapiRecorderPrototype.dll": {}
+        },
+        "frameworkReferences": [
+          "Microsoft.WindowsDesktop.App.WindowsForms"
+        ]
+      }
+    }
+  },
+  "libraries": {
+    "WasapiRecorderPrototype/1.0.0": {
+      "type": "project",
+      "path": "../../WasapiRecorderPrototype.csproj",
+      "msbuildProject": "../../WasapiRecorderPrototype.csproj"
+    }
+  },
+  "projectFileDependencyGroups": {
+    "net9.0-windows10.0.19041": [
+      "WasapiRecorderPrototype >= 1.0.0"
+    ]
+  },
+  "packageFolders": {
+    "C:\\Users\\Goliath\\.nuget\\packages\\": {}
+  },
+  "project": {
+    "version": "1.0.0",
+    "restore": {
+      "projectUniqueName": "D:\\Wasapi-Recorder-Prototype\\tests\\WasapiRecorderPrototype.SmokeTests\\WasapiRecorderPrototype.SmokeTests.csproj",
+      "projectName": "WasapiRecorderPrototype.SmokeTests",
+      "projectPath": "D:\\Wasapi-Recorder-Prototype\\tests\\WasapiRecorderPrototype.SmokeTests\\WasapiRecorderPrototype.SmokeTests.csproj",
+      "packagesPath": "C:\\Users\\Goliath\\.nuget\\packages\\",
+      "outputPath": "D:\\Wasapi-Recorder-Prototype\\tests\\WasapiRecorderPrototype.SmokeTests\\obj\\",
+      "projectStyle": "PackageReference",
+      "configFilePaths": [
+        "C:\\Users\\Goliath\\AppData\\Roaming\\NuGet\\NuGet.Config"
+      ],
+      "originalTargetFrameworks": [
+        "net9.0-windows10.0.19041.0"
+      ],
+      "sources": {
+        "https://api.nuget.org/v3/index.json": {}
+      },
+      "frameworks": {
+        "net9.0-windows10.0.19041": {
+          "targetAlias": "net9.0-windows10.0.19041.0",
+          "projectReferences": {
+            "D:\\Wasapi-Recorder-Prototype\\WasapiRecorderPrototype.csproj": {
+              "projectPath": "D:\\Wasapi-Recorder-Prototype\\WasapiRecorderPrototype.csproj"
+            }
+          }
+        }
+      },
+      "warningProperties": {
+        "warnAsError": [
+          "NU1605"
+        ]
+      },
+      "restoreAuditProperties": {
+        "enableAudit": "true",
+        "auditLevel": "low",
+        "auditMode": "direct"
+      },
+      "SdkAnalysisLevel": "9.0.300"
+    },
+    "frameworks": {
+      "net9.0-windows10.0.19041": {
+        "targetAlias": "net9.0-windows10.0.19041.0",
+        "imports": [
+          "net461",
+          "net462",
+          "net47",
+          "net471",
+          "net472",
+          "net48",
+          "net481"
+        ],
+        "assetTargetFallback": true,
+        "warn": true,
+        "downloadDependencies": [
+          {
+            "name": "Microsoft.Windows.SDK.NET.Ref",
+            "version": "[10.0.19041.57, 10.0.19041.57]"
+          }
+        ],
+        "frameworkReferences": {
+          "Microsoft.NETCore.App": {
+            "privateAssets": "all"
+          },
+          "Microsoft.Windows.SDK.NET.Ref.Windows": {
+            "privateAssets": "all"
+          }
+        },
+        "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\9.0.307/PortableRuntimeIdentifierGraph.json"
+      }
+    }
+  }
+}
